@@ -306,6 +306,14 @@ typedef struct _USBHOSTCONTROLLERINFO
     PUSB_DEVICE_PNP_STRINGS             UsbDeviceProperties;
 } USBHOSTCONTROLLERINFO, *PUSBHOSTCONTROLLERINFO;
 
+// Some USB 3 stacks do not answer IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
+// notably the vendor xHCI drivers for Windows XP/Vista/7 (Renesas, etc.). For
+// ports on such a hub, enum.c fills in a USB_NODE_CONNECTION_INFORMATION_EX_V2
+// itself from the hub type and the device's descriptors, and marks it by
+// setting Length to 0. A structure the driver filled in always has Length
+// set to its size.
+#define USBVIEW_V2_INFO_IS_INFERRED(v2) ((v2) != NULL && (v2)->Length == 0)
+
 typedef struct _USBROOTHUBINFO
 {
     USBDEVICEINFOTYPE                   DeviceInfoType;

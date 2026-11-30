@@ -940,6 +940,22 @@ UpdateTreeItemDeviceInfo(
         {
             DisplayPortConnectorProperties(PortConnectorProps, ConnectionInfoV2);
         }
+        else if (USBVIEW_V2_INFO_IS_INFERRED(ConnectionInfoV2))
+        {
+            // No port properties from this USB stack; say what was worked
+            // out about the port instead (see enum.c)
+            AppendTextBuffer("Protocols Supported (inferred, not reported by the USB driver):\r\n");
+            AppendTextBuffer(" USB 1.1:                         %s\r\n",
+                             ConnectionInfoV2->SupportedUsbProtocols.Usb110
+                             ? "yes" : "no");
+            AppendTextBuffer(" USB 2.0:                         %s\r\n",
+                             ConnectionInfoV2->SupportedUsbProtocols.Usb200
+                             ? "yes" : "no");
+            AppendTextBuffer(" USB 3.0:                         %s\r\n",
+                             ConnectionInfoV2->SupportedUsbProtocols.Usb300
+                             ? "yes" : "no");
+            AppendTextBuffer("\r\n");
+        }
 
         if (DeviceInfoNode)
         {
@@ -1470,6 +1486,11 @@ DisplayConnectionInfo (
     default:
         if(gDoAnnotation){AppendTextBuffer("  -> Device Bus Speed: Unknown\r\n");}
         else {AppendTextBuffer("\r\n");}
+    }
+
+    if (gDoAnnotation && USBVIEW_V2_INFO_IS_INFERRED(ConnectionInfoV2))
+    {
+        AppendTextBuffer("  (SuperSpeed status inferred from the device descriptors; the USB driver did not report it)\r\n");
     }
 
     if(gDoAnnotation){

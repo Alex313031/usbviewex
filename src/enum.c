@@ -102,14 +102,16 @@ EnumerateHub (
     _In_opt_ PUSB_DESCRIPTOR_REQUEST                ConfigDesc,
     _In_opt_ PUSB_DESCRIPTOR_REQUEST                BosDesc,
     _In_opt_ PSTRING_DESCRIPTOR_NODE                StringDescs,
-    _In_opt_ PUSB_DEVICE_PNP_STRINGS                DevProps
+    _In_opt_ PUSB_DEVICE_PNP_STRINGS                DevProps,
+    BOOL                                            ControllerIsXhci
 );
 
 VOID
 EnumerateHubPorts (
     HTREEITEM   hTreeParent,
     HANDLE      hHubDevice,
-    ULONG       NumPorts
+    ULONG       NumPorts,
+    BOOL        HubIsUsb30
 );
 
 PCHAR GetRootHubName (
@@ -375,6 +377,59 @@ EnumerateHostControllers (
 
 //*****************************************************************************
 //
+// ControllerIsXhci()
+//
+// Tells whether a host controller is an xHCI (USB 3) one from its PCI class
+// code, which does not depend on the vendor or on which driver is loaded:
+// class 0C (serial bus), subclass 03 (USB), programming interface 30 (xHCI;
+// 00 is UHCI, 10 OHCI, 20 EHCI). Windows lists it among the device's hardware
+// and compatible IDs, e.g. "PCI\VEN_1033&DEV_0194&CC_0C0330" or "PCI\CC_0C0330".
+//
+//*****************************************************************************
+
+static BOOL
+ControllerIsXhci (
+    HANDLE           deviceInfo,
+    PSP_DEVINFO_DATA deviceInfoData
+)
+{
+    static const DWORD properties[] = { SPDRP_COMPATIBLEIDS, SPDRP_HARDWAREID };
+    CHAR  ids[2048];
+    DWORD i;
+
+    for (i = 0; i < sizeof(properties) / sizeof(properties[0]); i++)
+    {
+        PCHAR id;
+
+        // Leave room for the two terminators of a REG_MULTI_SZ in case the
+        // registry value is missing them
+        ZeroMemory(ids, sizeof(ids));
+
+        if (!SetupDiGetDeviceRegistryProperty(deviceInfo,
+                                              deviceInfoData,
+                                              properties[i],
+                                              NULL,
+                                              (PBYTE)ids,
+                                              sizeof(ids) - 2,
+                                              NULL))
+        {
+            continue;
+        }
+
+        for (id = ids; *id != '\0'; id += strlen(id) + 1)
+        {
+            if (StrStrI(id, "CC_0C0330") != NULL)
+            {
+                return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
+}
+
+//*****************************************************************************
+//
 // EnumerateHostController()
 //
 // hTreeParent - Handle of the TreeView item under which host controllers
@@ -590,7 +645,8 @@ EnumerateHostController (
                          NULL,       // ConfigDesc
                          NULL,       // BosDesc
                          NULL,       // StringDescs
-                         NULL);      // We do not pass DevProps for RootHub
+                         NULL,       // We do not pass DevProps for RootHub
+                         ControllerIsXhci(deviceInfo, deviceInfoData));
         }
     }
     else
@@ -603,6 +659,148 @@ EnumerateHostController (
     return;
 }
 
+
+//*****************************************************************************
+//
+// HubLooksLikeUsb30()
+//
+// Used when the hub driver does not answer the Windows 8 queries, to decide
+// whether this is a USB 3 hub from what the older queries returned.
+//
+//*****************************************************************************
+
+static BOOL
+HubLooksLikeUsb30 (
+    PUSB_HUB_INFORMATION_EX             HubInfoEx,
+    PUSB_NODE_INFORMATION               HubInfo,
+    PCHAR                               HubName,
+    PUSB_NODE_CONNECTION_INFORMATION_EX ConnectionInfo,
+    BOOL                                ControllerIsXhci
+)
+{
+    // The driver said what it is; nothing to guess
+    if (HubInfoEx != NULL)
+    {
+        return (HubInfoEx->HubType == Usb30Hub) ? TRUE : FALSE;
+    }
+
+    // The root hub (no upstream connection) of an xHCI controller, whatever
+    // the vendor's driver chose to call it
+    if (ConnectionInfo == NULL && ControllerIsXhci)
+    {
+        return TRUE;
+    }
+
+    // A USB 3 hub descriptor (type 0x2A; USB 2 hubs use 0x29)
+    if (HubInfo != NULL &&
+        HubInfo->u.HubInformation.HubDescriptor.bDescriptorType == 0x2A)
+    {
+        return TRUE;
+    }
+
+    // Root hubs of vendor xHCI stacks, e.g. Renesas "NUSB3#ROOT_HUB30#..."
+    if (HubName != NULL && StrStrI(HubName, "HUB30") != NULL)
+    {
+        return TRUE;
+    }
+
+    // An external hub that enumerated with USB 3 descriptors
+    if (ConnectionInfo != NULL &&
+        ConnectionInfo->DeviceDescriptor.bcdUSB >= 0x0300)
+    {
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+//*****************************************************************************
+//
+// InferSuperSpeedInfo()
+//
+// Fills in the flags of a USB_NODE_CONNECTION_INFORMATION_EX_V2 that the hub
+// driver did not provide (see USBVIEW_V2_INFO_IS_INFERRED), from the device
+// itself:
+//
+//   - A device enumerated at SuperSpeed has a bMaxPacketSize0 of 9 (2^9 =
+//     512 bytes), and should have a bcdUSB of 3.00 or more. On its USB 2
+//     side the same device reports 8..64 and a bcdUSB of 2.10.
+//   - A device that can do SuperSpeed says so in its BOS descriptor, with a
+//     SuperSpeed (0x03) or SuperSpeedPlus (0x0A) device capability.
+//
+//*****************************************************************************
+
+static VOID
+InferSuperSpeedInfo (
+    PUSB_NODE_CONNECTION_INFORMATION_EX    ConnectionInfoEx,
+    PUSB_NODE_CONNECTION_INFORMATION_EX_V2 ConnectionInfoExV2,
+    PUSB_DESCRIPTOR_REQUEST                BosDescReq
+)
+{
+    BOOL ssCapable = FALSE;
+    BOOL sspCapable = FALSE;
+
+    if (ConnectionInfoEx->ConnectionStatus == NoDeviceConnected)
+    {
+        return;
+    }
+
+    if (BosDescReq != NULL)
+    {
+        PUCHAR bos = (PUCHAR)(BosDescReq + 1);
+        ULONG  total = ((PUSB_BOS_DESCRIPTOR)bos)->wTotalLength;
+        ULONG  offset = bos[0];
+
+        // Walk the device capability descriptors that follow the BOS header:
+        // bLength, bDescriptorType (0x10), bDevCapabilityType, ...
+        while (offset >= sizeof(USB_BOS_DESCRIPTOR) && offset + 3 <= total)
+        {
+            UCHAR length = bos[offset];
+
+            if (length < 3 || offset + length > total)
+            {
+                break;
+            }
+
+            if (bos[offset + 1] == 0x10)
+            {
+                if (bos[offset + 2] == 0x03)
+                {
+                    ssCapable = TRUE;
+                }
+                else if (bos[offset + 2] == 0x0A)
+                {
+                    sspCapable = TRUE;
+                }
+            }
+
+            offset += length;
+        }
+    }
+
+    // bMaxPacketSize0 decides it on its own: 9 is only valid at SuperSpeed
+    // (USB 2 speeds allow 8, 16, 32 and 64), so a device that wrongly keeps
+    // reporting a bcdUSB of 2.10 while linked at SuperSpeed is still caught.
+    if (ConnectionInfoEx->Speed >= UsbSuperSpeed ||
+        ConnectionInfoEx->DeviceDescriptor.bMaxPacketSize0 == 9)
+    {
+        // Running at SuperSpeed. Whether it is SuperSpeed or SuperSpeedPlus
+        // cannot be told apart from the descriptors alone, so only the
+        // former is claimed.
+        ConnectionInfoExV2->Flags.DeviceIsOperatingAtSuperSpeedOrHigher = 1;
+        ConnectionInfoEx->Speed = UsbSuperSpeed;
+        ssCapable = TRUE;
+    }
+
+    if (ssCapable || sspCapable)
+    {
+        ConnectionInfoExV2->Flags.DeviceIsSuperSpeedCapableOrHigher = 1;
+    }
+    if (sspCapable)
+    {
+        ConnectionInfoExV2->Flags.DeviceIsSuperSpeedPlusCapableOrHigher = 1;
+    }
+}
 
 //*****************************************************************************
 //
@@ -639,7 +837,8 @@ EnumerateHub (
     _In_opt_ PUSB_DESCRIPTOR_REQUEST                ConfigDesc,
     _In_opt_ PUSB_DESCRIPTOR_REQUEST                BosDesc,
     _In_opt_ PSTRING_DESCRIPTOR_NODE                StringDescs,
-    _In_opt_ PUSB_DEVICE_PNP_STRINGS                DevProps
+    _In_opt_ PUSB_DEVICE_PNP_STRINGS                DevProps,
+    BOOL                                            ControllerIsXhci
     )
 {
     // Initialize locals to not allocated state so the error cleanup routine
@@ -912,7 +1111,12 @@ EnumerateHub (
     EnumerateHubPorts(
         hItem,
         hHubDevice,
-        hubInfo->u.HubInformation.HubDescriptor.bNumberOfPorts
+        hubInfo->u.HubInformation.HubDescriptor.bNumberOfPorts,
+        HubLooksLikeUsb30(hubInfoEx,
+                          hubInfo,
+                          HubName,
+                          ConnectionInfo,
+                          ControllerIsXhci)
         );
 
 
@@ -996,7 +1200,8 @@ VOID
 EnumerateHubPorts (
     HTREEITEM   hTreeParent,
     HANDLE      hHubDevice,
-    ULONG       NumPorts
+    ULONG       NumPorts,
+    BOOL        HubIsUsb30
 )
 {
     ULONG       index = 0;
@@ -1132,8 +1337,25 @@ EnumerateHubPorts (
 
         if (!success || nBytes < sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2)) 
         {
-            FREE(connectionInfoExV2);
-            connectionInfoExV2 = NULL;
+            if (HubIsUsb30)
+            {
+                // The hub driver does not know this query, but this is a
+                // USB 3 hub (vendor xHCI stack on an older Windows). Keep the
+                // structure and fill it in ourselves; Length 0 marks it as
+                // inferred. The device flags are set once its descriptors
+                // have been read, further down.
+                ZeroMemory(connectionInfoExV2,
+                           sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2));
+                connectionInfoExV2->ConnectionIndex = index;
+                connectionInfoExV2->SupportedUsbProtocols.Usb110 = 1;
+                connectionInfoExV2->SupportedUsbProtocols.Usb200 = 1;
+                connectionInfoExV2->SupportedUsbProtocols.Usb300 = 1;
+            }
+            else
+            {
+                FREE(connectionInfoExV2);
+                connectionInfoExV2 = NULL;
+            }
         }
 
         connectionInfoEx->ConnectionIndex = index;
@@ -1300,6 +1522,11 @@ EnumerateHubPorts (
             bosDesc = NULL;
         }
 
+        if (USBVIEW_V2_INFO_IS_INFERRED(connectionInfoExV2))
+        {
+            InferSuperSpeedInfo(connectionInfoEx, connectionInfoExV2, bosDesc);
+        }
+
         if (configDesc != NULL &&
             AreThereStringDescriptors(&connectionInfoEx->DeviceDescriptor,
                                       (PUSB_CONFIGURATION_DESCRIPTOR)(configDesc+1)))
@@ -1338,7 +1565,8 @@ EnumerateHubPorts (
                             configDesc,
                             bosDesc,
                             stringDescs,
-                            DevProps);
+                            DevProps,
+                            FALSE);     // Only matters for a root hub
                 }
             }
         }
