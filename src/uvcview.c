@@ -268,6 +268,11 @@ HDEVNOTIFY      gNotifyDevHandle = NULL;
 HDEVNOTIFY      gNotifyHubHandle = NULL;
 HANDLE          ghStdOut         = NULL;
 
+// Output pane colors
+#define OUTPUT_BK_COLOR     RGB(32, 32, 32)
+#define OUTPUT_TEXT_COLOR   RGB(32, 255, 32)
+HBRUSH          ghOutputBrush    = NULL;
+
 BOOL            gbConsoleFile  = FALSE;
 BOOL            gbConsoleInitialized = FALSE;
 BOOL            gbButtonDown     = FALSE;
@@ -1087,6 +1092,21 @@ MainDlgProc (
     case WM_GETMINMAXINFO:
         USBView_OnMinMaxInfo(lParam);
         break;
+
+    // A read-only edit control asks its parent for colors with
+    // WM_CTLCOLORSTATIC (WM_CTLCOLOREDIT is only sent when it is writable).
+    case WM_CTLCOLORSTATIC:
+        if ((HWND) lParam == ghEditWnd && ghEditWnd != NULL)
+        {
+            if (ghOutputBrush == NULL)
+            {
+                ghOutputBrush = CreateSolidBrush(OUTPUT_BK_COLOR);
+            }
+            SetTextColor((HDC) wParam, OUTPUT_TEXT_COLOR);
+            SetBkColor((HDC) wParam, OUTPUT_BK_COLOR);
+            return (LRESULT) ghOutputBrush;
+        }
+        break;
     }
 
     return 0;
@@ -1257,6 +1277,14 @@ USBView_OnClose (
     UNREFERENCED_PARAMETER(hWnd);
 
     DestroyTree();
+
+    // Free the output pane's background brush. Should the pane be painted
+    // again before the program exits, WM_CTLCOLORSTATIC recreates it.
+    if (ghOutputBrush != NULL)
+    {
+        DeleteObject(ghOutputBrush);
+        ghOutputBrush = NULL;
+    }
 
     PostQuitMessage(0);
 }
