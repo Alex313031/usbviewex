@@ -5,16 +5,21 @@
 import("//build/config/win/win.gni")  # use_clang_cl
 
 group("usbview_all") {
-  public_deps = [ ":usbview" ]
+  public_deps = [ ":usbviewex" ]
 }
 
-executable("usbview") {
+group("usbview") {
+  public_deps = [ ":usbviewex" ]
+}
+
+executable("usbviewex") {
   # The sources are ANSI (narrow Win32 APIs, WinMain entry point).
   configs -= [ "//build/config/win:unicode" ]
   configs += [
     "//build/config/win:ansi",
     ":usbview_config",
   ]
+
   sources = [
     "src/codeanalysis.h",
     "src/debug.c",
@@ -37,6 +42,8 @@ executable("usbview") {
     "src/vndrlist.h",
     "src/xhci.h",
   ]
+
+  output_name = "usbview"
 }
 
 config("usbview_config") {

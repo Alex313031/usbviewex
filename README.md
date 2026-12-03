@@ -6,7 +6,8 @@ A fork of [Microsoft's USBView](https://github.com/Microsoft/Windows-driver-samp
 
 ## Synopsis
 
-It contains the nice to haves of the latest source, while preserving the styling and legacy OS support of the original [7.1 WDK](https://www.microsoft.com/en-us/download/details.aspx?id=11800) one.
+It contains the nice to haves of the latest source (currently [3fcc0f2](https://github.com/microsoft/Windows-driver-samples/commit/3fcc0f2bee2fbd40fe953ecbcb15b2bd8b0d3eb9)),
+while preserving the styling and legacy OS support of the original [7.1 WDK](https://www.microsoft.com/en-us/download/details.aspx?id=11800) one.
 
 I wanted a version of USBView that ran on XP, with no .NET Framework dependencies, but still supported xHCI/USB 3.x.
 
